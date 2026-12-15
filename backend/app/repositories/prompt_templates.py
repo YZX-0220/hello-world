@@ -180,19 +180,28 @@ class PromptTemplateRepository:
         result = await self.session.exec(stmt)
         return result.first()
 
-    async def get_accessible_template(self, identifier: str, user_id: str) -> PromptTemplate | None:
-        """按模板 id 或 code 查询当前用户可访问的 active 模板（系统预置或本人创建）。"""
-        key = identifier.strip()
-        if not key:
-            return None
+    async def resolve_accessible_templates(
+        self, identifiers: list[str], user_id: str
+    ) -> list[PromptTemplate]:
+        """按选择顺序解析可访问模板。ID 优先于编码，同一模板只应用一次。"""
+        if not identifiers:
+            return []
         await self.ensure_defaults()
         stmt = select(PromptTemplate).where(
             PromptTemplate.status == "active",
-            or_(PromptTemplate.id == key, PromptTemplate.code == key),
+            or_(col(PromptTemplate.id).in_(identifiers), col(PromptTemplate.code).in_(identifiers)),
             or_(PromptTemplate.scope == "system", PromptTemplate.user_id == user_id),
         )
-        result = await self.session.exec(stmt)
-        return result.first()
+        templates = (await self.session.exec(stmt)).all()
+        by_id = {t.id: t for t in templates}
+        by_code = {t.code: t for t in templates if t.code}
+        ordered: dict[str, PromptTemplate] = {}
+        for key in identifiers:
+            template = by_id.get(key) or by_code.get(key)
+            if template is None:
+                raise AppError(PROMPT_TEMPLATE_NOT_FOUND, "所选模板不可用，请重新选择。")
+            ordered[template.id] = template
+        return list(ordered.values())
 
     async def create(
         self,

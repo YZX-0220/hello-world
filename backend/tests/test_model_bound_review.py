@@ -366,3 +366,40 @@ async def test_ai_time_line_beyond_effective_duration_gets_one_internal_repair_t
     assert project["canvas_data"]["generation_review"]["status"] == "blocked"
     assert "时间线" in project["canvas_data"]["generation_review"]["content"]
     assert (await confirm(client, cid, headers, project)).status_code == 409
+
+
+@mark.parametrize(
+    ("protocol", "model", "requested", "effective"),
+    [
+        ("ark_seedance_v1", "doubao-seedance-2-5", 30, 30),
+        ("ark_seedance_v1", "doubao-seedance-2-5-flash", 20, 20),
+        ("dashscope_async_v1", "wan2.5-t2v-preview", 8, 10),
+    ],
+)
+async def test_review_uses_effective_duration_in_both_messages(
+    client, monkeypatch, protocol, model, requested, effective
+):
+    cid, headers, _ = await create_project(client)
+    cfg = await config(client, headers, model, protocol)
+    provider = ControlledProvider()
+    monkeypatch.setattr("app.services.agent_service.get_text_provider", lambda: provider)
+    current = (await client.get(f"/api/v1/conversations/{cid}/project")).json()
+    project = await prepare(
+        client,
+        cid,
+        headers,
+        current,
+        api_config_id=cfg["id"],
+        duration_seconds=requested,
+        resolution="720p",
+    )
+    review = project["canvas_data"]["generation_review"]
+    assert review["status"] == "ready"
+    assert project["current_spec"]["duration_seconds"] == effective
+    assert project["canvas_data"]["generation_requested_settings"]["duration_seconds"] == requested
+    system = provider.calls[0][0]["content"]
+    assert "每次生成限 1–15 秒" not in system
+    assert "纵深层次" in system
+    assert f"时长(秒): {effective}" in system
+    assert f"视频总时长必须为 {effective} 秒" in provider.calls[0][-1]["content"]
+    assert f"总时长（秒）：{effective}" in project["compiled_prompt"]

@@ -1,6 +1,8 @@
 """全片 AI 统筹规划（AI 导演向导）Schema。"""
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 
 class DirectorOutlineRequest(BaseModel):
@@ -46,6 +48,9 @@ class DirectorBreakdownRequest(BaseModel):
     country_codes: list[str] = Field(
         default_factory=list, max_length=20, description="目标传播国家代码列表"
     )
+    style_template_ids: list[
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+    ] = Field(default_factory=list, max_length=20, description="按选择顺序排列的模板 ID 或编码")
     style_template_id: str | None = Field(
         default=None, max_length=64, description="提示词模板库中的风格ID或Code"
     )

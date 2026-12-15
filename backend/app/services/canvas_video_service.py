@@ -457,13 +457,20 @@ class CanvasVideoService:
                 + "\n\n"
                 + inputs
             )
+            # 系统消息中的当前方案与本轮指令必须使用同一组生效参数。
+            review_brief = asset_spec.model_copy(
+                update={
+                    "duration_seconds": effective["duration_seconds"],
+                    "aspect_ratio": effective["aspect_ratio"],
+                }
+            )
             agent = AgentService(self._session)
             patch = {}
             assumptions = []
             suggestions = []
             for _attempt in range(2):
                 output = await agent.prepare_video(
-                    asset_spec,
+                    review_brief,
                     instruction,
                     images=images,
                     user_id=user_id,

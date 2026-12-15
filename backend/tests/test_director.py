@@ -2,6 +2,7 @@
 
 from app.core.config import settings
 from app.providers.email.fake import fake_instance
+from app.providers.text.fake import FakeTextProvider
 from httpx import AsyncClient, Response
 from pytest import MonkeyPatch, mark
 
@@ -307,3 +308,94 @@ async def test_director_openai_compatible_markdown_fence_and_error_format(
     err_body = res_err.json()
     assert err_body["error"]["code"] == "AGENT_OUTPUT_INVALID"
     assert "request_id" in err_body["error"]
+
+
+async def test_breakdown_orders_templates_and_separates_negative_content(client, monkeypatch):
+    await _register(client)
+    cid = await _create_conversation(client)
+    url = f"/api/v1/conversations/{cid}/director/breakdown"
+    headers = _csrf_headers(client)
+    payload = {
+        "total_duration": 40,
+        "segment_count": 3,
+        "script_draft": "清晨从竹林进入工坊，跟随匠人制作并点亮竹灯。",
+        "country_codes": ["FR"],
+    }
+    prompts = []
+
+    class Capture(FakeTextProvider):
+        async def generate(self, messages, **kwargs):
+            prompts.append(messages[0]["content"])
+            return await super().generate(messages, **kwargs)
+
+    monkeypatch.setattr("app.services.director_agent_service.get_text_provider", Capture)
+    for ids in ([], ["system_cinematic_realism_positive_v1"]):
+        response = await client.post(
+            url, headers=headers, json={**payload, "style_template_ids": ids}
+        )
+        assert response.status_code == 200
+        assert [s["duration"] for s in response.json()["segments"]] == [15, 15, 10]
+
+    templates = (await client.get("/api/v1/prompt-templates")).json()["items"]
+    storyboard = next(t for t in templates if t["code"] == "system_global_storyboard_v1")
+    style = next(t for t in templates if t["code"] == "system_cinematic_realism_positive_v1")
+    neg = next(t for t in templates if t["category"] == "negative")
+    payload.update(
+        style_template_ids=[style["id"], storyboard["id"], style["code"], neg["id"]],
+        style_template_id=style["id"],
+        custom_style_desc="灯罩边缘保留暖光",
+    )
+    response = await client.post(url, headers=headers, json=payload)
+    assert response.status_code == 200
+    prompt = prompts[-1]
+    assert prompt.count(style["content"]) == 1
+    assert prompt.index(style["content"]) < prompt.index(storyboard["content"])
+    assert "灯罩边缘保留暖光" in prompt
+    assert neg["content"] not in prompt.split("预设视觉风格参考")[-1]
+    assert "过曝" in prompt.split("预设视觉风格参考")[0]
+    assert "过曝" in response.json()["cultural_node_content"]
+    assert prompt.count("多余手指") == 1
+
+    # 同时兼容旧版向导重复提供的模板正文。
+    payload.update(style_template_ids=[style["id"]], custom_style_desc=style["content"])
+    assert (await client.post(url, headers=headers, json=payload)).status_code == 200
+    assert prompts[-1].count(style["content"]) == 1
+
+
+async def test_breakdown_rejects_foreign_templates_and_invalid_selections(client, monkeypatch):
+    await _register(client, "owner@test.com")
+    private = await client.post(
+        "/api/v1/prompt-templates",
+        json={"name": "个人模板", "content": "不可用于其他账号的创作"},
+        headers=_csrf_headers(client),
+    )
+    assert private.status_code == 201
+    client.cookies.clear()
+    await _register(client, "another@test.com")
+    cid = await _create_conversation(client)
+    url = f"/api/v1/conversations/{cid}/director/breakdown"
+    payload = {
+        "total_duration": 10,
+        "segment_count": 1,
+        "script_draft": "竹灯照亮木桌，光影随竹编纹理移动。",
+    }
+
+    async def unexpected_call(*args, **kwargs):
+        raise AssertionError("不可用模板不得触发模型调用")
+
+    monkeypatch.setattr(FakeTextProvider, "generate", unexpected_call)
+    for ids, status in (
+        (["system_global_storyboard_v1", private.json()["id"]], 404),
+        (["missing"], 404),
+        (["  "], 422),
+        (["x" * 65], 422),
+        (["x"] * 21, 422),
+    ):
+        result = await client.post(
+            url, headers=_csrf_headers(client), json={**payload, "style_template_ids": ids}
+        )
+        assert result.status_code == status
+    result = await client.post(
+        url, headers=_csrf_headers(client), json={**payload, "unexpected": []}
+    )
+    assert result.status_code == 422

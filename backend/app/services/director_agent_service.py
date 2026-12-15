@@ -1,6 +1,7 @@
 """全片 AI 统筹规划（AI 导演向导）编排服务。"""
 
 from math import ceil
+from re import split as regex_split
 from typing import Any, ClassVar
 
 from pydantic import ValidationError
@@ -250,18 +251,27 @@ class DirectorAgentService:
         # 2. 查询提示词模板库（支持 id 或 code，且做权限校验）
         custom_desc = (req.custom_style_desc or "").strip()
         style_parts: list[str] = []
-        if req.style_template_id:
-            tpl = await self._template_repo.get_accessible_template(req.style_template_id, user_id)
-            if tpl is not None:
+        # 旧客户端可能同时传首项 ID 和拼接后的模板正文。
+        identifiers = req.style_template_ids or (
+            [req.style_template_id] if req.style_template_id else []
+        )
+        templates = await self._template_repo.resolve_accessible_templates(identifiers, user_id)
+        positive_contents = []
+        for tpl in templates:
+            if tpl.category == "negative":
+                neg_parts.append(tpl.content)
+            else:
+                positive_contents.append(tpl.content.strip())
                 style_parts.append(f"模板名称：{tpl.name}\n模板参考内容：{tpl.content}")
-                if tpl.negative_prompt and tpl.negative_prompt.strip():
-                    neg_parts.append(tpl.negative_prompt.strip())
-        if custom_desc:
+            if tpl.negative_prompt:
+                neg_parts.append(tpl.negative_prompt)
+        if custom_desc and custom_desc != "\n".join(positive_contents):
             style_parts.append(f"用户自定义风格补充：{custom_desc}")
         style_template_content = (
             "\n".join(style_parts) or "电影级高清写实风格，自然光效，平稳运镜，色调协调统一"
         )
-        db_negative_prompts = "、".join(dict.fromkeys(neg_parts))
+        terms = (word.strip() for part in neg_parts for word in regex_split(r"[,，、\n]", part))
+        db_negative_prompts = "、".join(dict.fromkeys(term for term in terms if term))
 
         # 所有数据库查询完成后立即结束事务，避免在等待大模型响应期间持有 SQLite 连接
         await self._session.rollback()

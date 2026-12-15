@@ -127,11 +127,11 @@
           <div class="field-block">
             <label>1. 确认视频片段数量（以每片段 15 秒计算，{{ totalDuration }} 秒推荐 {{ recommendedSegments }} 个片段）</label>
             <div class="segment-counter-row">
-              <button type="button" class="step-ctrl-btn" :disabled="segmentCount <= 1" @click="segmentCount--">−</button>
-              <input v-model.number="segmentCount" type="number" min="1" max="20" class="segment-num-input" />
-              <button type="button" class="step-ctrl-btn" :disabled="segmentCount >= 20" @click="segmentCount++">+</button>
-              <span class="recommend-badge" @click="segmentCount = recommendedSegments">
-                使用推荐值：{{ recommendedSegments }} 个片段（共约 {{ segmentCount * 15 }} 秒）
+              <button type="button" class="step-ctrl-btn" :disabled="loading || segmentCount <= 1" @click="segmentCount--">−</button>
+              <input v-model.number="segmentCount" type="number" min="1" max="20" class="segment-num-input" :disabled="loading" />
+              <button type="button" class="step-ctrl-btn" :disabled="loading || segmentCount >= 20" @click="segmentCount++">+</button>
+              <span class="recommend-badge" @click="!loading && (segmentCount = recommendedSegments)">
+                使用推荐值：{{ recommendedSegments }} 个片段
               </span>
             </div>
           </div>
@@ -148,6 +148,7 @@
                 :key="c.code"
                 type="button"
                 class="select-pill"
+                :disabled="loading"
                 :class="{ active: selectedCountryCodes.includes(c.code) }"
                 @click="toggleCountryCode(c.code)"
               >
@@ -172,6 +173,7 @@
                 :key="tpl.id"
                 type="button"
                 class="select-pill style-pill"
+                :disabled="loading"
                 :class="{ active: selectedStyleIds.includes(tpl.id) }"
                 @click="toggleStyleTemplate(tpl)"
               >
@@ -179,11 +181,17 @@
                 <span v-if="selectedStyleIds.includes(tpl.id)" class="check-icon">✓</span>
               </button>
             </div>
+            <div v-if="stylePreview" class="preview-mini-box">
+              <strong>所选风格</strong> {{ stylePreview }}
+            </div>
             <textarea
               v-model="customStyleDesc"
               rows="3"
               class="style-textarea"
-              placeholder="点击上方模板可多选组合，也可在此直接输入或修改整体视觉风格（如：4K纪录片质感、暖调丁达尔光效、平稳推轨镜头）…"
+              maxlength="2000"
+              :disabled="loading"
+              aria-label="自定义风格补充"
+              placeholder="可单独描述风格，或补充所选模板的要求。切换模板会保留这里的文字。"
             ></textarea>
           </div>
         </div>
@@ -191,7 +199,7 @@
         <!-- ================= STEP 3：预览/微调各片段秒级提示词与全局节点 ================= -->
         <div v-else-if="step === 3 && planResult" class="director-body step3-body">
           <div class="step3-intro">
-            已按 <strong>{{ planResult.segments.length }} 个片段</strong> 完成 AI 视频可执行语言转换（精确到 0-5秒 / 5-10秒 / 10-15秒）。确认无误后点击右下角按钮，将自动在画布上生成所有对应节点。
+            已按 <strong>{{ planResult.segments.length }} 个片段</strong> 完成 AI 视频可执行语言转换，共 {{ planResult.segments.reduce((sum, seg) => sum + seg.duration, 0) }} 秒。确认无误后点击右下角按钮，将自动在画布上生成所有对应节点。
           </div>
 
           <!-- 三个全局提示词节点预览（均可微调） -->
@@ -216,7 +224,7 @@
             <div v-for="seg in planResult.segments" :key="seg.index" class="node-preview-card segment-card">
               <div class="card-head">
                 <span class="seg-badge">{{ seg.title }}</span>
-                <span class="seg-duration">{{ seg.duration }} 秒（0-5s / 5-10s / 10-15s 动作拆解）</span>
+                <span class="seg-duration">{{ seg.duration }} 秒</span>
               </div>
               <textarea v-model="seg.timeline_prompt" rows="4"></textarea>
             </div>
@@ -271,6 +279,7 @@ import type { CulturalGuidanceItem } from '@/services/culturalGuidance';
 import {
   generateDirectorOutline,
   generateDirectorBreakdown,
+  mergeWithGlobalNegativePrompts,
   type DirectorBreakdownResponse,
 } from '@/services/director';
 
@@ -310,32 +319,10 @@ const selectedCountryCodes = ref<string[]>([]);
 const styleTemplates = ref<StyleTemplateOption[]>([]);
 const loadingTemplates = ref(false);
 const selectedStyleIds = ref<string[]>([]);
-const customStyleDesc = ref<string>('4K高清电影质感，柔和自然光影，平稳镜头运动，画面色调统一');
+const customStyleDesc = ref('');
 
 // Step 3 状态
 const planResult = ref<DirectorBreakdownResponse | null>(null);
-
-// 全局基础负向词常量（不加 export，供组件内部合并去重使用）
-const GLOBAL_BASE_NEGATIVE_PROMPTS = [
-  '伪造新闻台标',
-  '虚假新闻水印',
-  '虚假采访拼接',
-  '乱码文字',
-  '字幕遮挡',
-  '不可读小字',
-  '主体裁切',
-];
-
-function mergeNegativePrompts(rawList: string[]): string {
-  const terms = rawList
-    .flatMap((item) => (item || '').replace(/^负面提示词[：:]\s*/, '').split(/[,，、]/))
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  if (!terms.length) return '';
-
-  return Array.from(new Set([...terms, ...GLOBAL_BASE_NEGATIVE_PROMPTS])).join(', ');
-}
 
 const recommendedSegments = computed(() => {
   const dur = Number(totalDuration.value) || 15;
@@ -374,7 +361,13 @@ const selectedCountriesList = computed(() =>
 );
 
 const selectedTemplatesList = computed(() =>
-  styleTemplates.value.filter((t) => selectedStyleIds.value.includes(t.id))
+  selectedStyleIds.value
+    .map(id => styleTemplates.value.find(t => t.id === id))
+    .filter((t): t is StyleTemplateOption => !!t)
+);
+
+const stylePreview = computed(() =>
+  selectedTemplatesList.value.filter(t => t.category !== 'negative').map(t => t.content).join(' / ')
 );
 
 // 合并选中国家的负面提示词 + 选中模板中的负面提示词 + 全局基础负面词（自动去重）
@@ -396,7 +389,7 @@ const mergedNegativePreview = computed(() => {
     }
   }
 
-  return mergeNegativePrompts(parts);
+  return parts.length ? mergeWithGlobalNegativePrompts(parts) : '';
 });
 
 function toggleCountryCode(code: string) {
@@ -409,33 +402,34 @@ function toggleStyleTemplate(tpl: StyleTemplateOption) {
   const idx = selectedStyleIds.value.indexOf(tpl.id);
   if (idx > -1) {
     selectedStyleIds.value.splice(idx, 1);
+  } else if (selectedStyleIds.value.length >= 20) {
+    errorMsg.value = '最多可同时选择 20 个模板';
+    return;
   } else {
     selectedStyleIds.value.push(tpl.id);
   }
 
-  const combinedTexts = styleTemplates.value
-    .filter((item) => selectedStyleIds.value.includes(item.id) && item.category !== 'negative')
-    .map((item) => item.content?.trim())
-    .filter(Boolean);
+  errorMsg.value = '';
+}
 
-  if (combinedTexts.length > 0) {
-    customStyleDesc.value = combinedTexts.join('\n');
-  } else {
-    customStyleDesc.value = '4K高清电影质感，柔和自然光影，平稳镜头运动，画面色调统一';
-  }
+function validDuration() {
+  if (Number.isInteger(totalDuration.value) && totalDuration.value >= 5 && totalDuration.value <= 300) return true;
+  errorMsg.value = '请填写 5 至 300 秒之间的整数时长。';
+  return false;
 }
 
 async function handleGenerateOutline(isRevision: boolean) {
   if (!props.conversationId) return;
-  if (!isRevision && !userIdea.value.trim()) {
-    errorMsg.value = '请先输入您的视频核心内容或想表达的思想';
+  if (!validDuration()) return;
+  if (!isRevision && userIdea.value.trim().length < 2) {
+    errorMsg.value = '核心创意至少需要 2 个字符。';
     return;
   }
   loading.value = true;
   errorMsg.value = '';
   try {
-    const res = await generateDirectorOutline(props.conversationId, {
-      total_duration: Math.max(5, Number(totalDuration.value) || 45),
+    const res = await generateDirectorOutline(request, props.conversationId, {
+      total_duration: totalDuration.value,
       user_idea: userIdea.value.trim() || '视频创作方案',
       current_draft: isRevision ? scriptDraft.value : null,
       revision_instruction: isRevision ? revisionInstruction.value.trim() : null,
@@ -452,42 +446,33 @@ async function handleGenerateOutline(isRevision: boolean) {
 }
 
 function goToStep2() {
-  if (!scriptDraft.value.trim()) {
-    errorMsg.value = '请先让 AI 展开剧本或直接编写剧本主要内容';
+  if (!validDuration()) return;
+  if (scriptDraft.value.trim().length < 10) {
+    errorMsg.value = '剧本至少需要 10 个字符，请补充内容后继续。';
     return;
   }
   segmentCount.value = recommendedSegments.value;
+  errorMsg.value = '';
   step.value = 2;
 }
 
 async function handleBreakdownScript() {
   if (!props.conversationId) return;
+  if (!Number.isInteger(segmentCount.value) || segmentCount.value < 1 || segmentCount.value > 20) {
+    errorMsg.value = '片段数必须为 1 至 20 之间的整数。';
+    return;
+  }
   loading.value = true;
   errorMsg.value = '';
   try {
-    const countryNames = selectedCountriesList.value.map((c) => c.name).join('、');
-    const res = await generateDirectorBreakdown(
-      props.conversationId,
-      {
-        total_duration: Math.max(5, Number(totalDuration.value) || 45),
-        segment_count: Math.max(1, Math.min(20, Number(segmentCount.value) || 1)),
-        script_draft: scriptDraft.value.trim(),
-        country_codes: selectedCountryCodes.value,
-        style_template_ids: selectedStyleIds.value,
-        style_template_id: selectedStyleIds.value[0] || null,
-        custom_style_desc: customStyleDesc.value.trim() || null,
-      },
-      {
-        countryNames,
-        negativePrompts: mergedNegativePreview.value,
-        styleContent: customStyleDesc.value.trim(),
-      }
-    );
-
-    if (res.cultural_node_content && !res.cultural_node_content.trim().startsWith('负面提示词：')) {
-      res.cultural_node_content = `负面提示词：${res.cultural_node_content.trim()}`;
-    }
-
+    const res = await generateDirectorBreakdown(request, props.conversationId, {
+      total_duration: Number(totalDuration.value),
+      segment_count: Number(segmentCount.value),
+      script_draft: scriptDraft.value.trim(),
+      country_codes: selectedCountryCodes.value,
+      style_template_ids: selectedStyleIds.value,
+      custom_style_desc: customStyleDesc.value.trim() || null,
+    });
     planResult.value = res;
     step.value = 3;
   } catch (err: any) {
@@ -844,6 +829,9 @@ function handleFinishAndCreateNodes() {
 }
 
 .preview-mini-box {
+  max-height: 120px;
+  overflow: auto;
+  overflow-wrap: anywhere;
   background: #0b0f19;
   border: 1px solid #1e293b;
   border-radius: 8px;
